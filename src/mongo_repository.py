@@ -1,307 +1,377 @@
-"""=== TO COMPLETE ===
+"""MongoDB repository for the product catalogue.
 
-This file is the implementation gap: 15 of the 17 methods are stubs
-(``ensure_indexes`` is a deliberate no-op, ``create_products`` is provided).
-
-The ``InMemoryProductRepository`` in ``memory_repository.py`` is the reference
-behavior. Implement this repository on MongoDB.
-
-No application-level caching, no Python tricks: speed must come from the
-database.
+Products keep references to category and brand documents.  Reads use
+``$lookup`` so renaming an entity is immediately visible without rewriting
+the whole catalogue.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+import uuid
+from typing import Any
 
-from pymongo import MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient
+from pymongo.errors import DuplicateKeyError
 
 import repository
-from models import Brand, CatalogStats, Category, Product, ProductPage, ProductQuery
+from models import Brand, CatalogStats, Category, CategoryStats, Product, ProductPage, ProductQuery
 from repository import ProductRepository
 
 LOGGER = logging.getLogger(__name__)
 
-# The Mongo collection that holds products. A neutral contract detail: the
-# test fixtures and seeder import this to know where to clean up. Deliberately
-# NOT a performance hint (no mention of indexes, $text, keyset, projections).
 PRODUCT_COLLECTION_NAME = "product"
+CATEGORY_COLLECTION_NAME = "category"
+BRAND_COLLECTION_NAME = "brand"
+
 
 class MongoProductRepository(ProductRepository):
-    """MongoDB-backed repository. The 17 methods below are the same contract as
-    ``InMemoryProductRepository``, implemented on MongoDB.
-
-    ``__init__`` receives the URI and DB name from the factory; it does NOT
-    read environment variables. 15 of the 17 methods currently raise
-    ``NotImplementedError`` (``ensure_indexes`` is a deliberate no-op,
-    ``create_products`` is provided).
-
-    The member docstrings state the contract ONLY. They deliberately contain
-    NO hints about indexes, ``$text``, keyset pagination, or projections.
-
-    Name matching follows the same convention: every name comparison is
-    case-sensitive (``Books`` and ``books`` are two distinct entities); the
-    only case-insensitive match is ``ProductQuery.search_text``.
-    """
+    """MongoDB implementation of the shared repository contract."""
 
     def __init__(self, uri: str, db_name: str) -> None:
-        self._uri = uri
-        self._db_name = db_name
-        # Lazy client: no connection is opened until an operation actually runs.
         self._client = MongoClient(uri)
         self._db = self._client[db_name]
+        self._products = self._db[PRODUCT_COLLECTION_NAME]
+        self._categories = self._db[CATEGORY_COLLECTION_NAME]
+        self._brands = self._db[BRAND_COLLECTION_NAME]
 
     def close(self) -> None:
-        """Release backend resources. Called once at shutdown."""
-        LOGGER.info("close()")
         self._client.close()
 
-    def create_product(self, product: Product) -> Product:
-        """Create a single product.
+    @staticmethod
+    def _entity_id() -> str:
+        return uuid.uuid4().hex
 
-        The repository generates the product ``id`` (the placeholder carried
-        on ``product`` is replaced); a referenced category / brand is
-        auto-created on first sight of its name. Returns the stored product.
-        """
-        LOGGER.info("create_product(%r, %s, %d)", product.name, product.price, product.stock)
-        self._db[PRODUCT_COLLECTION_NAME].insert_one(product.dict())        
+    def _get_or_create(self, collection: Any, name: str) -> dict[str, str]:
+        existing = collection.find_one({"name": name}, {"_id": 0, "id": 1, "name": 1})
+        if existing is not None:
+            return existing
+        entity = {"id": self._entity_id(), "name": name}
+        try:
+            collection.insert_one(entity)
+        except DuplicateKeyError:
+            # A unique name index makes a concurrent insert harmless.
+            existing = collection.find_one({"name": name}, {"_id": 0, "id": 1, "name": 1})
+            if existing is not None:
+                return existing
+            raise
+        return entity
+
+    def _document_for(self, product: Product) -> dict[str, Any]:
+        category = (
+            self._get_or_create(self._categories, product.category.name)
+            if product.category is not None
+            else None
+        )
+        brand = (
+            self._get_or_create(self._brands, product.brand.name)
+            if product.brand is not None
+            else None
+        )
+        return {
+            "id": product.id or self._entity_id(),
+            "name": product.name,
+            "description": product.description,
+            "category_id": category["id"] if category else None,
+            "brand_id": brand["id"] if brand else None,
+            "price": product.price,
+            "stock": product.stock,
+            "rating": product.rating,
+            "units_sold": product.units_sold,
+            "created_at": product.created_at,
+        }
+
+    @staticmethod
+    def _product_from_doc(doc: dict[str, Any]) -> Product:
+        category = doc.get("category")
+        brand = doc.get("brand")
+        return Product(
+            id=doc["id"],
+            name=doc["name"],
+            description=doc["description"],
+            category=Category(id=category["id"], name=category["name"]) if category else None,
+            brand=Brand(id=brand["id"], name=brand["name"]) if brand else None,
+            price=doc["price"],
+            stock=doc["stock"],
+            rating=doc["rating"],
+            units_sold=doc["units_sold"],
+            created_at=doc["created_at"],
+        )
+
+    @staticmethod
+    def _lookup_stages() -> list[dict[str, Any]]:
+        return [
+            {
+                "$lookup": {
+                    "from": CATEGORY_COLLECTION_NAME,
+                    "localField": "category_id",
+                    "foreignField": "id",
+                    "as": "category",
+                }
+            },
+            {
+                "$unwind": {
+                    "path": "$category",
+                    "preserveNullAndEmptyArrays": True,
+                }
+            },
+            {
+                "$lookup": {
+                    "from": BRAND_COLLECTION_NAME,
+                    "localField": "brand_id",
+                    "foreignField": "id",
+                    "as": "brand",
+                }
+            },
+            {"$unwind": {"path": "$brand", "preserveNullAndEmptyArrays": True}},
+        ]
+
+    def create_product(self, product: Product) -> Product:
+        document = self._document_for(product)
+        self._products.insert_one(document)
+        stored = self.get_product(document["id"])
+        assert stored is not None
+        return stored
 
     def create_products(self, products: list[Product]) -> list[Product]:
-        """Insert many products in one bulk call (the seed path).
-
-        Each product ``id`` is generated by the repository, as in
-        ``create_product``. The referenced entities are created ONCE per name
-        for the whole batch. Returns the stored products in input order; an
-        empty input returns an empty list.
-        """
-        LOGGER.info("create_products(%d)", len(products))
-        # Not required immediately. Can be implemented later.
-        return [self.create_product(product) for product in products]
+        if not products:
+            return []
+        documents = [self._document_for(product) for product in products]
+        self._products.insert_many(documents, ordered=True)
+        result = list(
+            self._products.aggregate(
+                self._lookup_stages()
+                + [{"$match": {"id": {"$in": [doc["id"] for doc in documents]}}}]
+            )
+        )
+        by_id = {doc["id"]: self._product_from_doc(doc) for doc in result}
+        return [by_id[doc["id"]] for doc in documents]
 
     def get_product(self, product_id: str) -> Product | None:
-        """Return the product with ``product_id`` (entities materialized at fetch time).
-
-        Never raises: an unknown or malformed id yields ``None``.
-        """
-        LOGGER.info("get_product(%r)", product_id)
-        # raise NotImplementedError("TODO: implement 'get_product' using MongoDB")
-        #lets implement this method to fetch a product by its id from the MongoDB collection. We will use the find_one method to retrieve the product document and convert it back to a Product object.
-        product_doc = self._db[PRODUCT_COLLECTION_NAME].find_one({"id": product_id})
-        if product_doc:
-            return Product(**product_doc)
-        return None
+        if not product_id:
+            return None
+        pipeline = [{"$match": {"id": product_id}}] + self._lookup_stages()
+        doc = next(iter(self._products.aggregate(pipeline)), None)
+        return self._product_from_doc(doc) if doc is not None else None
 
     def update_product(self, product: Product) -> Product:
-        """Fully replace the mutable fields of the stored product targeted by ``product.id``.
+        existing = self._products.find_one({"id": product.id}, {"created_at": 1})
+        if existing is None:
+            raise repository.EntityNotFoundError(f"product id {product.id!r} not found")
+        document = self._document_for(product)
+        document["id"] = product.id
+        document["created_at"] = existing["created_at"]
+        self._products.replace_one({"id": product.id}, document)
+        updated = self.get_product(product.id)
+        assert updated is not None
+        return updated
 
-        An unknown or malformed ``product.id`` raises
-        ``repository.EntityNotFoundError``. The argument ``created_at`` is
-        IGNORED: the stored value is kept. ``category`` / ``brand`` are
-        re-bound BY NAME: the argument entity ids are ignored, an unknown name
-        is auto-created, and ``None`` detaches the product from that entity.
-        The repository does NOT re-validate the fields: it trusts the typed
-        product. Returns the updated product.
-        """
-        LOGGER.info("update_product(%r, %r)", product.id, product.name)
-        # raise NotImplementedError("TODO: implement 'update_product' using MongoDB")
-        self._db[PRODUCT_COLLECTION_NAME].replace_one({"id": product.id}, product.dict())
-        return product
+    def _pipeline_for(
+        self, query: ProductQuery, *, include_page: bool = True
+    ) -> list[dict[str, Any]]:
+        match: dict[str, Any] = {}
+        if query.price_min is not None or query.price_max is not None:
+            match["price"] = {}
+            if query.price_min is not None:
+                match["price"]["$gte"] = query.price_min
+            if query.price_max is not None:
+                match["price"]["$lte"] = query.price_max
+        if query.min_rating is not None:
+            match["rating"] = {"$gte": query.min_rating}
+        if query.in_stock is not None:
+            match["stock"] = {"$gt": 0} if query.in_stock else 0
+        if query.search_text is not None:
+            pattern = re.escape(query.search_text)
+            match["$or"] = [
+                {"name": {"$regex": pattern, "$options": "i"}},
+                {"description": {"$regex": pattern, "$options": "i"}},
+            ]
+
+        stages: list[dict[str, Any]] = [{"$match": match}] + self._lookup_stages()
+        entity_match: dict[str, Any] = {}
+        if query.category is not None:
+            entity_match["category.name"] = query.category
+        if query.brand is not None:
+            entity_match["brand.name"] = query.brand
+        if entity_match:
+            stages.append({"$match": entity_match})
+        direction = ASCENDING if query.sort_ascending else DESCENDING
+        stages.append({"$sort": {query.sort_field: direction, "id": ASCENDING}})
+        if include_page:
+            page_size = max(1, min(100, query.page_size))
+            page = max(1, query.page)
+            stages.extend(
+                [
+                    {"$skip": (page - 1) * page_size},
+                    {"$limit": page_size},
+                ]
+            )
+        return stages
 
     def list_products(self, query: ProductQuery) -> ProductPage:
-        """Filter, sort and paginate products according to ``query``.
+        page_size = max(1, min(100, query.page_size))
+        page = max(1, query.page)
+        base = self._pipeline_for(query, include_page=False)
+        pipeline = [
+            {
+                "$facet": {
+                    "items": base + [{"$skip": (page - 1) * page_size}, {"$limit": page_size}],
+                    "count": base + [{"$count": "value"}],
+                }
+            }
+        ]
+        result = next(iter(self._products.aggregate(pipeline)), {"items": [], "count": []})
+        items = [self._product_from_doc(doc) for doc in result["items"]]
+        total = result["count"][0]["value"] if result["count"] else 0
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        return ProductPage(items, total, page, page_size, total_pages)
 
-        ``price_min`` / ``price_max`` are inclusive; the ``category`` /
-        ``brand`` filters are by NAME (exact, case-sensitive);
-        ``search_text`` is a case-insensitive substring match on the product
-        name or description. Ties on ``sort_field`` are broken by ``id`` ascending.
-        """
-        LOGGER.info("list_products(%r)", query)
-        # raise NotImplementedError("TODO: implement 'list_products' using MongoDB")
-        # Implementing list_products method to filter, sort, and paginate products based on the provided query.
-        filter_query = {}
-        if query.price_min is not None:
-            filter_query["price"] = {"$gte": query.price_min}
-        if query.price_max is not None:
-            filter_query.setdefault("price", {})["$lte"] = query.price_max
-        if query.category is not None:
-            filter_query["category"] = query.category
-        if query.brand is not None:
-            filter_query["brand"] = query.brand
-        if query.search_text is not None:
-            filter_query["$or"] = [
-                {"name": {"$regex": query.search_text, "$options": "i"}},
-                {"description": {"$regex": query.search_text, "$options": "i"}}
-            ]
-        # Apply the filter to the database query
-        cursor = self._db[PRODUCT_COLLECTION_NAME].find(filter_query)
-        # Sorting
-        if query.sort_field:
-            sort_order = 1 if query.sort_order == "asc" else -1
-            cursor = cursor.sort(query.sort_field, sort_order)
-        # Pagination
-        total_count = cursor.count()
-        cursor = cursor.skip((query.page - 1) * query.page_size).limit(query.page_size)
-        products = [Product(**doc) for doc in cursor]
-        return ProductPage(products=products, total=total_count, page=query.page, page_size=query.page_size)
+    def explain_list_products(self, query: ProductQuery) -> dict[str, Any]:
+        """Return MongoDB's execution plan for a catalogue query."""
+        return self._products.database.command(
+            "explain",
+            {
+                "aggregate": PRODUCT_COLLECTION_NAME,
+                "pipeline": self._pipeline_for(query),
+                "cursor": {},
+            },
+        )
 
     def delete_product(self, product_id: str) -> None:
-        """Delete the product with ``product_id``; returns ``None``.
-
-        An unknown or malformed id raises ``repository.EntityNotFoundError``.
-        """
-        LOGGER.info("delete_product(%r)", product_id)
-        # raise NotImplementedError("TODO: implement 'delete_product' using MongoDB")
-        self._db[PRODUCT_COLLECTION_NAME].delete_one({"id": product_id})
+        result = self._products.delete_one({"id": product_id})
+        if result.deleted_count == 0:
+            raise repository.EntityNotFoundError(f"product id {product_id!r} not found")
 
     def get_stats(self) -> CatalogStats:
-        """Return whole-catalog statistics.
-
-        ``total`` is the number of products in the catalog: a plain count of
-        stored products, not a total price, not a total stock, and not a
-        count of distinct product names. ``by_category`` contains ONLY
-        products that HAVE a category, keyed by the current category name and
-        sorted by codepoint order; uncategorized products are excluded from
-        ``by_category`` (they still count in ``total`` / ``average_price``).
-        """
-        LOGGER.info("get_stats()")
-        # raise NotImplementedError("TODO: implement 'get_stats' using MongoDB")
-        total = self._db[PRODUCT_COLLECTION_NAME].count_documents({})
-        by_category = {}
-        pipeline = [
-            {"$match": {"category": {"$ne": None}}},
-            {"$group": {"_id": "$category", "count": {"$sum": 1}}},
-            {"$sort": {"_id": 1}}
-        ]
-        for doc in self._db[PRODUCT_COLLECTION_NAME].aggregate(pipeline):
-            by_category[doc["_id"]] = doc["count"]
-        return CatalogStats(total=total, by_category=by_category)
+        summary = next(
+            iter(
+                self._products.aggregate(
+                    [
+                        {
+                            "$group": {
+                                "_id": None,
+                                "total": {"$sum": 1},
+                                "average": {"$avg": "$price"},
+                            }
+                        }
+                    ]
+                )
+            ),
+            None,
+        )
+        if summary is None:
+            return CatalogStats(0, 0.0, {})
+        groups = self._products.aggregate(
+            self._lookup_stages()
+            + [
+                {"$match": {"category": {"$ne": None}}},
+                {
+                    "$group": {
+                        "_id": "$category.name",
+                        "count": {"$sum": 1},
+                        "average": {"$avg": "$price"},
+                        "total_value": {"$sum": {"$multiply": ["$price", "$stock"]}},
+                    }
+                },
+                {"$sort": {"_id": ASCENDING}},
+            ]
+        )
+        by_category = {
+            doc["_id"]: CategoryStats(doc["count"], doc["average"], doc["total_value"])
+            for doc in groups
+        }
+        return CatalogStats(summary["total"], summary["average"], by_category)
 
     def ensure_indexes(self) -> None:
-        """Ensure backend indexes exist. Idempotent."""
-        LOGGER.info("ensure_indexes()")
-        # Not required immediately. Can be implemented later.
-        pass
+        self._products.create_index([("id", ASCENDING)], unique=True, name="product_id")
+        self._products.create_index(
+            [
+                ("category_id", ASCENDING),
+                ("price", ASCENDING),
+                ("created_at", DESCENDING),
+                ("id", ASCENDING),
+            ],
+            name="category_price_created",
+        )
+        self._products.create_index(
+            [
+                ("brand_id", ASCENDING),
+                ("price", ASCENDING),
+                ("created_at", DESCENDING),
+                ("id", ASCENDING),
+            ],
+            name="brand_price_created",
+        )
+        self._products.create_index(
+            [
+                ("rating", ASCENDING),
+                ("stock", ASCENDING),
+                ("created_at", DESCENDING),
+                ("id", ASCENDING),
+            ],
+            name="rating_stock_created",
+        )
+        self._products.create_index(
+            [("created_at", DESCENDING), ("id", ASCENDING)], name="created_id"
+        )
+        self._categories.create_index([("id", ASCENDING)], unique=True, name="category_id")
+        self._categories.create_index([("name", ASCENDING)], unique=True, name="category_name")
+        self._brands.create_index([("id", ASCENDING)], unique=True, name="brand_id")
+        self._brands.create_index([("name", ASCENDING)], unique=True, name="brand_name")
 
     def list_categories(self) -> list[Category]:
-        """Return every category, sorted by name ascending (codepoint order).
-
-        Categories are created implicitly when products are saved with an
-        unknown name.
-        """
-        LOGGER.info("list_categories()")
-        # raise NotImplementedError("TODO: implement 'list_categories' using MongoDB")
-        cursor = self._db[PRODUCT_COLLECTION_NAME].distinct("category", {"category": {"$ne": None}})
-        return sorted([Category(id=cat, name=cat) for cat in cursor], key=lambda c: c.name)
+        return [
+            Category(id=doc["id"], name=doc["name"])
+            for doc in self._categories.find({}, {"_id": 0}).sort("name", ASCENDING)
+        ]
 
     def get_category(self, category_id: str) -> Category | None:
-        """Return the category with ``category_id`` or ``None``.
-
-        Never raises: an unknown or malformed id yields ``None``. Categories
-        are created implicitly when products are saved with an unknown name.
-        """
-        LOGGER.info("get_category(%r)", category_id)
-        # raise NotImplementedError("TODO: implement 'get_category' using MongoDB")
-        cursor = self._db[PRODUCT_COLLECTION_NAME].find({"category": category_id})
-        if cursor:
-            return Category(id=cursor[0]["category"], name=cursor[0]["category"])
-        return None
+        doc = self._categories.find_one({"id": category_id}, {"_id": 0})
+        return Category(id=doc["id"], name=doc["name"]) if doc else None
 
     def rename_category(self, category_id: str, new_name: str) -> Category:
-        """Rename the category; ``new_name`` is trimmed.
-
-        An unknown or malformed ``category_id`` raises
-        ``repository.EntityNotFoundError``; a name identical to the current
-        one (case-sensitive) is a no-op returning the entity. Whether the
-        ``id`` is preserved across a rename is implementation-defined (see
-        the ``Category.id`` / ``Brand.id`` docstrings); every product
-        referencing the category carries the new name at the next fetch.
-        Returns the renamed entity.
-        """
-        LOGGER.info("rename_category(%r, %r)", category_id, new_name)
-        # raise NotImplementedError("TODO: implement 'rename_category' using MongoDB")
-        result = self._db[PRODUCT_COLLECTION_NAME].update_many(
-            {"category": category_id},
-            {"$set": {"category": new_name}}
-        )
-        if result.matched_count == 0:
-            raise repository.EntityNotFoundError(f"Category with id {category_id} not found")
-        return Category(id=new_name, name=new_name)
+        entity = self.get_category(category_id)
+        if entity is None:
+            raise repository.EntityNotFoundError(f"category id {category_id!r} not found")
+        name = new_name.strip()
+        if entity.name != name:
+            self._categories.update_one({"id": category_id}, {"$set": {"name": name}})
+        return Category(category_id, name)
 
     def delete_category(self, category_id: str) -> int:
-        """Delete the category; returns the number of products affected.
-
-        Every product that carried the category is detached (its ``category``
-        becomes ``None``; the product survives, nothing is deleted on the
-        product side). An unknown or malformed id raises
-        ``repository.EntityNotFoundError``. The count is 0 for an orphaned
-        category.
-        """
-        LOGGER.info("delete_category(%r)", category_id)
-        # raise NotImplementedError("TODO: implement 'delete_category' using MongoDB")
-        result = self._db[PRODUCT_COLLECTION_NAME].update_many(
-            {"category": category_id},
-            {"$set": {"category": None}}
-        )
-        return result.modified_count
+        if self.get_category(category_id) is None:
+            raise repository.EntityNotFoundError(f"category id {category_id!r} not found")
+        affected = self._products.update_many(
+            {"category_id": category_id}, {"$set": {"category_id": None}}
+        ).modified_count
+        self._categories.delete_one({"id": category_id})
+        return affected
 
     def list_brands(self) -> list[Brand]:
-        """Return every brand, sorted by name ascending (codepoint order).
-
-        Brands are created implicitly when products are saved with an unknown
-        name.
-        """
-        LOGGER.info("list_brands()")
-        # raise NotImplementedError("TODO: implement 'list_brands' using MongoDB")
-        cursor = self._db[PRODUCT_COLLECTION_NAME].find().distinct("brand")
-        return [Brand(id=brand, name=brand) for brand in cursor]
+        return [
+            Brand(id=doc["id"], name=doc["name"])
+            for doc in self._brands.find({}, {"_id": 0}).sort("name", ASCENDING)
+        ]
 
     def get_brand(self, brand_id: str) -> Brand | None:
-        """Return the brand with ``brand_id`` or ``None``.
-
-        Never raises: an unknown or malformed id yields ``None``. Brands are
-        created implicitly when products are saved with an unknown name.
-        """
-        LOGGER.info("get_brand(%r)", brand_id)
-        # raise NotImplementedError("TODO: implement 'get_brand' using MongoDB")
-        cursor = self._db[PRODUCT_COLLECTION_NAME].find({"brand": brand_id})
-        if cursor:
-            return Brand(id=cursor[0]["brand"], name=cursor[0]["brand"])
-        return None
+        doc = self._brands.find_one({"id": brand_id}, {"_id": 0})
+        return Brand(id=doc["id"], name=doc["name"]) if doc else None
 
     def rename_brand(self, brand_id: str, new_name: str) -> Brand:
-        """Rename the brand; ``new_name`` is trimmed.
-
-        An unknown or malformed ``brand_id`` raises
-        ``repository.EntityNotFoundError``; a name identical to the current
-        one (case-sensitive) is a no-op returning the entity. Whether the
-        ``id`` is preserved across a rename is implementation-defined (see
-        the ``Category.id`` / ``Brand.id`` docstrings); every product
-        referencing the brand carries the new name at the next fetch. Returns
-        the renamed entity.
-        """
-        LOGGER.info("rename_brand(%r, %r)", brand_id, new_name)
-        # raise NotImplementedError("TODO: implement 'rename_brand' using MongoDB")
-        result = self._db[PRODUCT_COLLECTION_NAME].update_many(
-            {"brand": brand_id},
-            {"$set": {"brand": new_name}}
-        )
-        if result.matched_count == 0:
-            raise repository.EntityNotFoundError(f"Brand with id {brand_id} not found")
-        return Brand(id=new_name, name=new_name)
+        entity = self.get_brand(brand_id)
+        if entity is None:
+            raise repository.EntityNotFoundError(f"brand id {brand_id!r} not found")
+        name = new_name.strip()
+        if entity.name != name:
+            self._brands.update_one({"id": brand_id}, {"$set": {"name": name}})
+        return Brand(brand_id, name)
 
     def delete_brand(self, brand_id: str) -> int:
-        """Delete the brand; returns the number of products affected.
-
-        Every product that carried the brand is detached (its ``brand``
-        becomes ``None``; the product survives, nothing is deleted on the
-        product side). An unknown or malformed id raises
-        ``repository.EntityNotFoundError``. The count is 0 for an orphaned
-        brand.
-        """
-        LOGGER.info("delete_brand(%r)", brand_id)
-        # raise NotImplementedError("TODO: implement 'delete_brand' using MongoDB")
-        result = self._db[PRODUCT_COLLECTION_NAME].update_many(
-            {"brand": brand_id},
-            {"$set": {"brand": None}}
-        )
-        return result.modified_count
+        if self.get_brand(brand_id) is None:
+            raise repository.EntityNotFoundError(f"brand id {brand_id!r} not found")
+        affected = self._products.update_many(
+            {"brand_id": brand_id}, {"$set": {"brand_id": None}}
+        ).modified_count
+        self._brands.delete_one({"id": brand_id})
+        return affected

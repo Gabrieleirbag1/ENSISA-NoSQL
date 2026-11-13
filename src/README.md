@@ -50,8 +50,9 @@ Deux backends implémentent le même contrat de repository :
   l'implémentation de référence. Toute donnée stockée ici est perdue au
   redémarrage du service.
 - `mongo_repository.py:MongoProductRepository` :
-  **à compléter**. Presque toutes ses méthodes lèvent
-  `NotImplementedError` pour l'instant ; à vous de l'implémenter.
+  implémentation persistante MongoDB. Les produits référencent les documents
+  `category` et `brand`; les lectures les matérialisent avec `$lookup`, ce qui
+  rend les renommages visibles sans réécrire le catalogue.
 
 La variable d'environnement `STORE_BACKEND` est obligatoire (pas de valeur
 par défaut). Pour basculer sur l'implémentation MongoDB, donnez-lui la
@@ -85,6 +86,13 @@ Le jeu de données est déterministe (graine RNG fixe), sauf `created_at`. Toute
 les insertions passent par `create_products` par lots de 500 ; `seed.py` ne
 construit volontairement aucun index. C'est l'application qui le fait au
 démarrage.
+
+Au démarrage, `ensure_indexes()` crée les index uniques des entités et les
+index composites des produits (`category_id`/`brand_id` avec prix, date et
+identifiant, ainsi que les parcours rating/stock et date/id). Ils sont
+idempotents. Pour analyser une requête depuis Python, le repository Mongo
+expose `explain_list_products(ProductQuery(...))`, qui retourne le plan
+MongoDB de l'agrégation utilisée pour la liste.
 
 
 ## Tests
