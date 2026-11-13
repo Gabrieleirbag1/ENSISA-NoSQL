@@ -219,9 +219,9 @@ _repository_lock = threading.Lock()
 def get_repository() -> ProductRepository:
     """Build (once) and return the configured repository singleton.
 
-    Reads ``STORE_BACKEND`` (``memory`` | ``mongo``; must be specified),
+    Reads ``STORE_BACKEND`` (``memory`` | ``mongo``; defaults to ``memory``),
     ``MONGO_URI`` (default ``DEFAULT_MONGO_URI``) and ``MONGO_DB`` (default
-    ``DEFAULT_MONGO_DB``). An unknown or missing ``STORE_BACKEND`` raises
+    ``DEFAULT_MONGO_DB``). An unknown ``STORE_BACKEND`` raises
     ``RuntimeError``. The singleton is guarded by a lock so
     concurrent first callers cannot race two constructions.
     """
@@ -230,11 +230,7 @@ def get_repository() -> ProductRepository:
         if _repository is not None:
             return _repository
 
-        backend = os.environ.get("STORE_BACKEND", None)
-        if backend is None:
-            raise RuntimeError(
-                "STORE_BACKEND must be specificed; valid values are: memory, mongo"
-            )
+        backend = os.environ.get("STORE_BACKEND", "memory")
         if backend == "memory":
             from memory_repository import InMemoryProductRepository
 

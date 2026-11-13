@@ -54,8 +54,8 @@ Deux backends implémentent le même contrat de repository :
   `category` et `brand`; les lectures les matérialisent avec `$lookup`, ce qui
   rend les renommages visibles sans réécrire le catalogue.
 
-La variable d'environnement `STORE_BACKEND` est obligatoire (pas de valeur
-par défaut). Pour basculer sur l'implémentation MongoDB, donnez-lui la
+La variable d'environnement `STORE_BACKEND` est facultative et vaut `memory`
+par défaut. Pour basculer sur l'implémentation MongoDB, donnez-lui la
 valeur `mongo`. Par exemple:
 
 ```bash
