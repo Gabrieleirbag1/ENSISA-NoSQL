@@ -1,629 +1,455 @@
-"""Repository tests, parameterized over both backends (memory + mongo)."""
+"""API tests, parameterized over both backends via the injected repo."""
 
 from __future__ import annotations
 
-import contextlib
-import math
+import re
 from datetime import datetime
 
 import pytest
 
-from models import Brand, Category, Product, ProductQuery
-from repository import EntityNotFoundError
+from models import ProductQuery
+
+ALL_PRODUCT_FIELDS = {
+    "id",
+    "name",
+    "description",
+    "category",
+    "brand",
+    "price",
+    "stock",
+    "rating",
+    "units_sold",
+    "created_at",
+}
 
 
-def _payload(name: str) -> dict:
-    return {
-        "name": name,
-        "description": "a description",
-        "category": "Books",
-        "brand": "Acme",
-        "price": 10.0,
-        "stock": 5,
-        "rating": 4.0,
-        "units_sold": 3,
-    }
+def _all_products(repo):
+    """Fetch every product from the repository (paginated)."""
+    out = []
+    page = 1
+    while True:
+        p = repo.list_products(ProductQuery(page=page, page_size=100))
+        out.extend(p.items)
+        if page >= p.total_pages or not p.items:
+            break
+        page += 1
+    return out
 
 
-def _to_product(product_id: str, payload: dict, created_at: datetime | None = None) -> Product:
-    """Build a typed ``update_product`` argument from a mutable-field payload.
-
-    The argument ``created_at`` defaults to a DISTINCTIVE fixed date, so an
-    implementation that wrongly adopted the argument value couldn't pass the
-    preservation tests.
-    """
-    normalized = Product.validate_payload(payload)
-    return Product(id=product_id, created_at=created_at or datetime(2026, 2, 1), **normalized)
+def _is_iso_utc(value: str) -> bool:
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
 
 
-def _assert_tiebreak(items: list[Product], field: str) -> None:
-    """Among consecutive items with equal ``field``, id must be ascending."""
-    for i in range(len(items) - 1):
-        a, b = items[i], items[i + 1]
-        if getattr(a, field) == getattr(b, field):
-            assert a.id < b.id, f"tie on {field} not broken by id ascending"
+def test_list_products_shape(client, test_products):
+    resp = client.get("/api/products")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert set(data.keys()) == {"items", "total", "page", "page_size", "total_pages"}
+    assert data["total"] == len(test_products)
+    assert data["page"] == 1
+    assert data["page_size"] == 20
+    assert len(data["items"]) == 20
+    for item in data["items"]:
+        assert set(item.keys()) == ALL_PRODUCT_FIELDS
+        assert _is_iso_utc(item["created_at"])
+        for entity_key in ("category", "brand"):
+            if item[entity_key] is None:
+                continue
+            assert set(item[entity_key].keys()) == {"id", "name"}
+            assert isinstance(item[entity_key]["id"], str) and item[entity_key]["id"]
+            assert isinstance(item[entity_key]["name"], str)
 
 
-def test_create_product_generates_id_and_round_trips(repo):
-    created = repo.create_product(Product.from_dict(_payload("New Thing")))
-    assert created.id  # generated, non-empty
-    assert created.id != ""
-    fetched = repo.get_product(created.id)
-    assert fetched is not None
-    assert fetched == created
-
-
-def test_create_product_generates_unique_ids(repo):
-    a = repo.create_product(Product.from_dict(_payload("A")))
-    b = repo.create_product(Product.from_dict(_payload("B")))
-    assert a.id != b.id
-
-
-def test_create_products_count_unique_retrievable(repo):
-    before = repo.get_stats().total
-    products = [Product.from_dict(_payload(f"P{i}")) for i in range(10)]
-    created = repo.create_products(products)
-    assert len(created) == 10
-    # entities are created once per name for the whole batch: one shared id
-    assert len({p.category.id for p in created}) == 1
-    after = repo.get_stats().total
-    assert after == before + 10
-    all_ids = [p.id for p in repo.list_products(ProductQuery(page_size=100)).items]
-    assert len(all_ids) == after
-    assert len(set(all_ids)) == after
-    assert all(all_ids)
-    for pid in all_ids:
-        assert repo.get_product(pid) is not None
-
-
-def test_create_products_empty_input_returns_empty_list(repo):
-    assert repo.create_products([]) == []
-
-
-def test_get_product_existing(repo):
-    created = repo.create_product(Product.from_dict(_payload("GetMe")))
-    fetched = repo.get_product(created.id)
-    assert fetched is not None
-    assert fetched == created
-
-
-def test_get_product_missing(repo):
-    assert repo.get_product("missing-id-xyz") is None
-
-
-def test_get_product_malformed_id_returns_none(repo):
-    assert repo.get_product("%%%not-a-real-id@@@") is None
-    assert repo.get_product("") is None
-
-
-def test_update_product_changes_fields_and_round_trips(repo):
-    created = repo.create_product(Product.from_dict(_payload("Before")))
-    payload = {
-        "name": "After",
-        "description": "updated description",
-        "category": "Toys",
-        "brand": "Globex",
-        "price": 42.5,
-        "stock": 7,
-        "rating": 4.9,
-        "units_sold": 123,
-    }
-    updated = repo.update_product(_to_product(created.id, payload))
-    fetched = repo.get_product(created.id)
-    assert fetched is not None
-    assert fetched == updated
-    assert fetched.name == "After"
-    assert fetched.description == "updated description"
-    assert fetched.category is not None and fetched.category.name == "Toys"
-    assert fetched.brand is not None and fetched.brand.name == "Globex"
-    assert fetched.price == 42.5
-    assert fetched.stock == 7
-    assert fetched.rating == 4.9
-    assert fetched.units_sold == 123
-
-
-def test_update_product_preserves_id_and_created_at(repo):
-    # A fixed, clearly-not-now created_at: a buggy "reset created_at to now
-    # on update" implementation cannot pass this test.
-    fixed_dt = datetime(2020, 1, 1, 12, 0, 0)
-    product = Product(
-        id="",
-        name="PreserveMe",
-        description="a description",
-        category=Category(id=None, name="Books"),
-        brand=Brand(id=None, name="Acme"),
-        price=10.0,
-        stock=5,
-        rating=4.0,
-        units_sold=3,
-        created_at=fixed_dt,
-    )
-    created = repo.create_product(product)
-    assert created.created_at == fixed_dt  # create preserves the passed value
-    # The update argument carries a DISTINCTIVE created_at: it must be
-    # ignored, the stored value kept.
-    updated = repo.update_product(_to_product(created.id, _payload("PreserveMe2")))
-    assert updated.id == created.id
-    assert updated.created_at == fixed_dt
-    fetched = repo.get_product(created.id)
-    assert fetched is not None
-    assert fetched.id == created.id
-    assert fetched.created_at == fixed_dt
-
-
-def test_update_product_unknown_id_raises(repo):
-    with pytest.raises(EntityNotFoundError):
-        repo.update_product(_to_product("no-such-id", _payload("Ghost")))
-
-
-def test_update_product_malformed_id_raises(repo):
-    for bad in ("%%%not-a-real-id@@@", ""):
-        with pytest.raises(EntityNotFoundError):
-            repo.update_product(_to_product(bad, _payload("Ghost")))
-
-
-def test_update_product_trusts_the_typed_product(repo):
-    # The repository does NOT re-validate: it trusts the typed product.
-    # Boundary validation belongs to the entry points that build the product.
-    created = repo.create_product(Product.from_dict(_payload("Base")))
-    evil = Product(
-        id=created.id,
-        name="Base",
-        description="a description",
-        category=None,
-        brand=None,
-        price=-3.5,
-        stock=0,
-        rating=0.0,
-        units_sold=0,
-        created_at=datetime(2026, 2, 1),
-    )
-    updated = repo.update_product(evil)
-    assert updated.price == -3.5
-
-
-def test_update_product_rebinds_entities_by_name_and_detaches(repo):
-    created = repo.create_product(
-        Product.from_dict({"name": "Bind", "category": "Books", "brand": "Acme", "price": 1.0})
-    )
-    forged = Product(
-        id=created.id,
-        name="Bind",
-        description="a description",
-        category=Category(id="FORGED", name="NewShelf"),  # argument id ignored
-        brand=None,  # detaches
-        price=2.0,
-        stock=1,
-        rating=0.0,
-        units_sold=0,
-        created_at=datetime(2026, 2, 1),
-    )
-    updated = repo.update_product(forged)
-    assert updated.category is not None
-    assert updated.category.name == "NewShelf"
-    assert updated.category.id != "FORGED"  # re-bound by name, auto-created
-    assert updated.brand is None
-
-
-def test_list_products_unfiltered(repo, test_products):
-    page = repo.list_products(ProductQuery())
-    assert page.total == len(test_products)
-    assert page.page_size == 20  # default
-    assert len(page.items) == 20  # first page of 26
-    assert page.total_pages == math.ceil(len(test_products) / 20)
-    # default sort: created_at descending
-    created = [p.created_at for p in page.items]
-    assert created == sorted(created, reverse=True)
-    latest = max(test_products, key=lambda p: p.created_at)
-    assert page.items[0].name == latest.name
-
-
-def test_list_products_filter_category(repo, test_products):
-    page = repo.list_products(ProductQuery(category="Books", page_size=100))
-    expected = [p for p in test_products if p.category is not None and p.category.name == "Books"]
-    assert page.total == len(expected)
-    assert all(p.category is not None and p.category.name == "Books" for p in page.items)
-
-
-def test_list_products_price_range_inclusive(repo, test_products):
-    page = repo.list_products(ProductQuery(price_min=100.0, page_size=100))
-    expected = [p for p in test_products if p.price >= 100.0]
-    assert page.total == len(expected)
-    assert any(p.price == 100.0 for p in page.items)
-
-    page_max = repo.list_products(ProductQuery(price_max=100.0, page_size=100))
-    expected_max = [p for p in test_products if p.price <= 100.0]
-    assert page_max.total == len(expected_max)
-    assert any(p.price == 100.0 for p in page_max.items)
-
-
-def test_list_products_min_rating_inclusive(repo, test_products):
-    page = repo.list_products(ProductQuery(min_rating=4.0, page_size=100))
-    expected = [p for p in test_products if p.rating >= 4.0]
-    assert page.total == len(expected)
-    assert any(p.rating == 4.0 for p in page.items)
-
-
-def test_list_products_in_stock_true(repo, test_products):
-    page = repo.list_products(ProductQuery(in_stock=True, page_size=100))
-    expected = [p for p in test_products if p.stock > 0]
-    assert page.total == len(expected)
-    assert all(p.stock > 0 for p in page.items)
-
-
-def test_list_products_in_stock_false(repo, test_products):
-    page = repo.list_products(ProductQuery(in_stock=False, page_size=100))
-    expected = [p for p in test_products if p.stock == 0]
-    assert len(expected) >= 1
-    assert page.total == len(expected)
-    assert all(p.stock == 0 for p in page.items)
-
-
-def test_list_products_combined_filters(repo, test_products):
-    page = repo.list_products(
-        ProductQuery(
-            category="Books", price_min=40.0, price_max=100.0, min_rating=3.5, page_size=100
-        )
-    )
-    expected = [
-        p
-        for p in test_products
-        if p.category is not None
-        and p.category.name == "Books"
-        and 40.0 <= p.price <= 100.0
-        and p.rating >= 3.5
-    ]
-    assert len(expected) >= 1
-    assert page.total == len(expected)
-
-
-def test_list_products_sort_price_asc(repo):
-    page = repo.list_products(ProductQuery(sort_field="price", sort_ascending=True, page_size=100))
-    prices = [p.price for p in page.items]
+def test_list_products_filter_and_sort(client):
+    resp = client.get("/api/products?category=Books&sort_field=price&sort_ascending=true")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["items"], "expected at least one Books product"
+    assert all(it["category"]["name"] == "Books" for it in data["items"])
+    prices = [it["price"] for it in data["items"]]
     assert prices == sorted(prices)
-    _assert_tiebreak(page.items, "price")
 
 
-def test_list_products_sort_rating_desc(repo):
-    page = repo.list_products(
-        ProductQuery(sort_field="rating", sort_ascending=False, page_size=100)
-    )
-    ratings = [p.rating for p in page.items]
-    assert ratings == sorted(ratings, reverse=True)
-    _assert_tiebreak(page.items, "rating")
-
-
-def test_list_products_sort_name_asc(repo):
-    page = repo.list_products(ProductQuery(sort_field="name", sort_ascending=True, page_size=100))
-    names = [p.name for p in page.items]
-    assert names == sorted(names)
-    _assert_tiebreak(page.items, "name")
-
-
-def test_list_products_search_name_only(repo):
-    # "zulu" appears only in a name (Zulu Rope), never in a description.
-    page = repo.list_products(ProductQuery(search_text="zulu", page_size=100))
-    assert page.total >= 1
-    assert any(p.name.lower() == "zulu rope" for p in page.items)
-    assert all("zulu" not in p.description.lower() for p in page.items)
-
-
-def test_list_products_search_description_only(repo):
-    # "zebrawood" appears only in a description (Alpha Chair), never in a name:
-    # proves the search reaches the description, not just the name.
-    page = repo.list_products(ProductQuery(search_text="zebrawood", page_size=100))
-    assert page.total >= 1
-    assert any(p.description.lower() == "made of zebrawood" for p in page.items)
-    assert all("zebrawood" not in p.name.lower() for p in page.items)
-
-
-def test_list_products_search_zero_matches(repo):
-    page = repo.list_products(ProductQuery(search_text="qqqzzznotthere", page_size=100))
-    assert page.total == 0
-    assert page.items == []
-
-
-def test_list_products_search_combined_with_category(repo, test_products):
-    page = repo.list_products(ProductQuery(search_text="chair", category="Toys", page_size=100))
-    expected = [
-        p
-        for p in test_products
-        if p.category is not None
-        and p.category.name == "Toys"
-        and ("chair" in p.name.lower() or "chair" in p.description.lower())
-    ]
-    assert len(expected) >= 1
-    assert page.total == len(expected)
-    assert all(p.category is not None and p.category.name == "Toys" for p in page.items)
-
-
-def test_list_products_pagination_page2_disjoint_from_page1(repo):
-    p1 = repo.list_products(ProductQuery(page=1, page_size=10))
-    p2 = repo.list_products(ProductQuery(page=2, page_size=10))
-    ids1 = {p.id for p in p1.items}
-    ids2 = {p.id for p in p2.items}
-    assert len(p1.items) == 10
-    assert len(p2.items) == 10
+def test_list_products_page2_disjoint_from_page1(client):
+    p1 = client.get("/api/products?page=1&page_size=10").get_json()
+    p2 = client.get("/api/products?page=2&page_size=10").get_json()
+    ids1 = {it["id"] for it in p1["items"]}
+    ids2 = {it["id"] for it in p2["items"]}
     assert not (ids1 & ids2)
 
 
-def test_list_products_pagination_last_page_short(repo, test_products):
-    total = len(test_products)
-    page_size = 10
-    total_pages = math.ceil(total / page_size)
-    last = repo.list_products(ProductQuery(page=total_pages, page_size=page_size))
-    assert last.total_pages == total_pages
-    assert len(last.items) == total - (total_pages - 1) * page_size
+def test_list_products_invalid_sort_field_400(client):
+    assert client.get("/api/products?sort_field=bogus").status_code == 400
 
 
-def test_list_products_pagination_beyond_last_page_empty(repo, test_products):
-    page = repo.list_products(ProductQuery(page=999, page_size=10))
-    assert page.items == []
-    assert page.total == len(test_products)
+def test_list_products_unknown_query_params_ignored(client):
+    resp = client.get("/api/products?category=Books&totally_bogus=123&another=xyz")
+    assert resp.status_code == 200
 
 
-def test_delete_product_existing(repo):
-    created = repo.create_product(Product.from_dict(_payload("ToDelete")))
-    before = repo.get_stats().total
-    assert repo.delete_product(created.id) is None
-    assert repo.get_product(created.id) is None
-    assert repo.get_stats().total == before - 1
+def test_post_valid(client):
+    payload = {
+        "name": "New Product",
+        "description": "d",
+        "price": 12.5,
+        "stock": 3,
+        "rating": 4.0,
+    }
+    resp = client.post("/api/products", json=payload)
+    assert resp.status_code == 201
+    assert resp.headers.get("Location") == f"/api/products/{resp.get_json()['id']}"
+    data = resp.get_json()
+    assert data["id"]  # generated id present
+    assert data["name"] == "New Product"
+    assert data["price"] == 12.5
+    # absent category / brand on the payload serialize as null
+    assert data["category"] is None
+    assert data["brand"] is None
 
 
-def test_delete_product_missing_raises(repo):
-    with pytest.raises(EntityNotFoundError):
-        repo.delete_product("no-such-id")
+def test_post_missing_name(client):
+    resp = client.post("/api/products", json={"price": 12.5})
+    assert resp.status_code == 400
 
 
-def test_delete_product_malformed_id_raises(repo):
-    for bad in ("%%%not-a-real-id@@@", ""):
-        with pytest.raises(EntityNotFoundError):
-            repo.delete_product(bad)
+def test_post_negative_price(client):
+    resp = client.post("/api/products", json={"name": "X", "price": -5})
+    assert resp.status_code == 400
 
 
-def test_get_stats(repo, test_products):
-    stats = repo.get_stats()
-    assert stats.total == len(test_products)
-    # products without a category are EXCLUDED from by_category
-    assert sum(cs.count for cs in stats.by_category.values()) <= stats.total
-    assert list(stats.by_category.keys()) == sorted(stats.by_category.keys())
+def test_post_rating_out_of_range(client):
+    resp = client.post("/api/products", json={"name": "X", "price": 12.5, "rating": 7.0})
+    assert resp.status_code == 400
 
-    expected_avg = sum(p.price for p in test_products) / len(test_products)
-    assert stats.average_price == pytest.approx(expected_avg)
 
-    groups: dict[str, list[Product]] = {}
-    for p in test_products:
+def test_post_malformed_json(client):
+    resp = client.post("/api/products", data="{this is not json", content_type="application/json")
+    assert resp.status_code == 400
+
+
+def test_get_by_id(client):
+    created = client.post("/api/products", json={"name": "FetchMe", "price": 9.9}).get_json()
+    resp = client.get(f"/api/products/{created['id']}")
+    assert resp.status_code == 200
+    assert resp.get_json()["id"] == created["id"]
+
+
+def test_get_unknown_id_404(client):
+    assert client.get("/api/products/does-not-exist").status_code == 404
+
+
+def test_get_malformed_id_404_not_500(client):
+    assert client.get("/api/products/not-an-id").status_code == 404
+
+
+def _put_payload(**overrides):
+    payload = {
+        "name": "Updated Product",
+        "description": "updated description",
+        "category": "Toys",
+        "brand": "Globex",
+        "price": 33.0,
+        "stock": 9,
+        "rating": 4.5,
+        "units_sold": 77,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_put_updates_product_and_preserves_identity(client):
+    created = client.post("/api/products", json={"name": "ToEdit", "price": 10.0}).get_json()
+    resp = client.put(f"/api/products/{created['id']}", json=_put_payload())
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert set(data.keys()) == ALL_PRODUCT_FIELDS
+    assert data["id"] == created["id"]
+    assert data["created_at"] == created["created_at"]
+    assert data["name"] == "Updated Product"
+    assert data["description"] == "updated description"
+    assert data["category"] is not None and data["category"]["name"] == "Toys"
+    assert set(data["category"].keys()) == {"id", "name"}
+    assert data["brand"] is not None and data["brand"]["name"] == "Globex"
+    assert set(data["brand"].keys()) == {"id", "name"}
+    assert data["price"] == 33.0
+    assert data["stock"] == 9
+    assert data["rating"] == 4.5
+    assert data["units_sold"] == 77
+    # the update is persisted
+    got = client.get(f"/api/products/{created['id']}").get_json()
+    assert got == data
+
+
+def test_put_unknown_id_404(client):
+    resp = client.put("/api/products/does-not-exist", json=_put_payload())
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "not found"}
+
+
+def test_put_malformed_id_404_not_500(client):
+    resp = client.put("/api/products/not-an-id", json=_put_payload())
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "not found"}
+
+
+def test_put_negative_price_400(client):
+    created = client.post("/api/products", json={"name": "ToEdit", "price": 10.0}).get_json()
+    resp = client.put(f"/api/products/{created['id']}", json=_put_payload(price=-5))
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "price must be > 0"
+
+
+def test_put_rating_out_of_range_400(client):
+    created = client.post("/api/products", json={"name": "ToEdit", "price": 10.0}).get_json()
+    resp = client.put(f"/api/products/{created['id']}", json=_put_payload(rating=7.0))
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "rating must be within [0, 5]"
+
+
+def test_put_unknown_id_with_invalid_body_is_404_not_400(client):
+    # the 404-over-400 priority order: existence is checked before validation
+    resp = client.put("/api/products/does-not-exist", json={"name": "X", "price": -5})
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "not found"}
+
+
+def test_put_malformed_json_400(client):
+    created = client.post("/api/products", json={"name": "ToEdit", "price": 10.0}).get_json()
+    resp = client.put(
+        f"/api/products/{created['id']}",
+        data="{this is not json",
+        content_type="application/json",
+    )
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "invalid JSON body"}
+
+
+def test_delete_product(client):
+    created = client.post("/api/products", json={"name": "DeleteMe", "price": 5.0}).get_json()
+    pid = created["id"]
+    assert client.delete(f"/api/products/{pid}").status_code == 204
+    assert client.get(f"/api/products/{pid}").status_code == 404
+    assert client.delete(f"/api/products/{pid}").status_code == 404
+
+
+def test_stats_matches_ground_truth(client, repo):
+    resp = client.get("/api/products/stats")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    products = _all_products(repo)
+    total = len(products)
+    assert data["total"] == total
+    # Money is compared with a two-cent tolerance to absorb a last-ulp sum
+    # difference between the Python and Mongo backends.
+    assert data["average_price"] == pytest.approx(sum(p.price for p in products) / total, abs=0.02)
+    # products without a category are excluded from by_category
+    assert sum(v["count"] for v in data["by_category"].values()) <= total
+
+    groups: dict[str, list] = {}
+    for p in products:
         if p.category is None:
             continue
         groups.setdefault(p.category.name, []).append(p)
-    assert set(stats.by_category.keys()) == set(groups)
-    for cat, cs in stats.by_category.items():
+    assert set(data["by_category"].keys()) == set(groups)
+    for cat, vals in data["by_category"].items():
         g = groups[cat]
-        assert cs.count == len(g)
-        assert cs.average_price == pytest.approx(sum(p.price for p in g) / len(g))
-        assert cs.total_value == pytest.approx(sum(p.price * p.stock for p in g))
+        assert vals["count"] == len(g)
+        assert vals["average_price"] == pytest.approx(sum(p.price for p in g) / len(g), abs=0.02)
+        assert vals["total_value"] == pytest.approx(sum(p.price * p.stock for p in g), abs=0.02)
 
 
-def test_list_categories_sorted_by_name(repo, test_products):
-    categories = repo.list_categories()
-    names = [c.name for c in categories]
-    assert names == sorted(names)  # codepoint order
-    assert all(c.id for c in categories)  # ids always populated
-    assert set(names) == {p.category.name for p in test_products if p.category is not None}
+def test_meta_backend(client, repo, test_products):
+    resp = client.get("/meta")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    expected_backend = "mongo" if type(repo).__module__ == "mongo_repository" else "memory"
+    assert data["backend"] == expected_backend
+    assert data["product_count"] == len(test_products)
 
 
-def test_get_category_by_id(repo):
-    categories = repo.list_categories()
-    books = next(c for c in categories if c.name == "Books")
-    assert repo.get_category(books.id) == books
+def test_list_categories(client):
+    resp = client.get("/api/categories")
+    assert resp.status_code == 200
+    items = resp.get_json()
+    assert isinstance(items, list) and items
+    assert all(set(i.keys()) == {"id", "name"} for i in items)
+    assert [i["name"] for i in items] == sorted(i["name"] for i in items)
+    assert len({i["id"] for i in items}) == len(items)
 
 
-def test_get_category_unknown_or_malformed_returns_none(repo):
-    assert repo.get_category("") is None
+def test_list_brands(client):
+    resp = client.get("/api/brands")
+    assert resp.status_code == 200
+    items = resp.get_json()
+    assert isinstance(items, list) and items
+    assert all(set(i.keys()) == {"id", "name"} for i in items)
+    assert [i["name"] for i in items] == sorted(i["name"] for i in items)
+    assert len({i["id"] for i in items}) == len(items)
 
 
-def test_rename_category_updates_products_and_listing(repo):
-    books = next(c for c in repo.list_categories() if c.name == "Books")
-    # stored products (real ids) filtered by category name
-    book_products = repo.list_products(ProductQuery(category="Books", page_size=100)).items
-    assert book_products  # hand data invariant
-    renamed = repo.rename_category(books.id, "Literature")
-    assert renamed.name == "Literature"
-    for p in book_products:
-        fetched = repo.get_product(p.id)
-        assert fetched is not None
-        assert fetched.category is not None and fetched.category.name == "Literature"
-    names = [c.name for c in repo.list_categories()]
-    assert names.count("Literature") == 1
-    assert "Books" not in names
+def _first_category(client):
+    items = client.get("/api/categories").get_json()
+    return items[0]["id"], items[0]["name"]
 
 
-def test_rename_category_id_is_stable_in_memory(repo, backend):
+def test_rename_category(client):
+    cid, _ = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", json={"name": "Renamed Cat"})
+    assert resp.status_code == 200
+    assert resp.get_json()["name"] == "Renamed Cat"
+
+
+def test_rename_category_id_is_stable_in_memory(client, backend):
     # id stability across a rename is an in-memory reference detail: a
     # denormalized implementation may re-issue the id on rename.
     if backend != "memory":
         pytest.skip("id stability is specific to the in-memory reference")
-    books = next(c for c in repo.list_categories() if c.name == "Books")
-    renamed = repo.rename_category(books.id, "Literature")
-    assert renamed.id == books.id  # the reference freezes the id at creation
-    assert repo.get_category(books.id).name == "Literature"
+    cid, _ = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", json={"name": "Renamed Cat"})
+    assert resp.status_code == 200
+    assert resp.get_json()["id"] == cid
 
 
-def test_rename_category_same_name_is_a_noop(repo):
-    books = next(c for c in repo.list_categories() if c.name == "Books")
-    result = repo.rename_category(books.id, "Books")
-    assert result.id == books.id and result.name == "Books"
-    assert repo.get_category(books.id) == books
+def test_rename_category_same_name_is_idempotent(client):
+    cid, name = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", json={"name": name})
+    assert resp.status_code == 200
+    assert resp.get_json() == {"id": cid, "name": name}
 
 
-def test_rename_category_trims_the_new_name(repo):
-    books = next(c for c in repo.list_categories() if c.name == "Books")
-    renamed = repo.rename_category(books.id, "   Padded Name   ")
-    assert renamed.name == "Padded Name"
-    assert repo.get_category(renamed.id).name == "Padded Name"
+def test_rename_category_extra_json_keys_are_ignored(client):
+    cid, name = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", json={"name": name, "junk": 123, "another": "x"})
+    assert resp.status_code == 200
+    assert resp.get_json()["name"] == name
 
 
-def test_rename_category_unknown_id_raises(repo):
-    with pytest.raises(EntityNotFoundError):
-        repo.rename_category("no-such-id", "Whatever")
-    with pytest.raises(EntityNotFoundError):
-        repo.rename_category("%%%not-a-real-id@@@", "Whatever")
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (["not", "a", "dict"], "body must be a JSON object"),
+        ({}, "name is required"),
+        ({"name": 42}, "name must be a string"),
+    ],
+    ids=["non-dict", "missing-name", "non-string-name"],
+)
+def test_rename_category_invalid_bodies_400(client, body, error):
+    cid, _ = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", json=body)
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": error}
 
 
-def test_rename_category_snapshot_keeps_the_old_entity(repo):
-    # Snapshot semantics: a product snapshot taken BEFORE the rename keeps
-    # the old entity; a fresh refetch carries the new name.
-    snapshot = repo.list_products(ProductQuery(category="Books", page_size=1)).items[0]
-    books = snapshot.category
-    repo.rename_category(books.id, "Shelves")
-    assert snapshot.category.name == "Books"  # the stale snapshot is the contract
-    refetched = repo.get_product(snapshot.id)
-    assert refetched is not None
-    assert refetched.category.name == "Shelves"
+def test_rename_category_malformed_json_400(client):
+    cid, _ = _first_category(client)
+    resp = client.put(f"/api/categories/{cid}", data="{bad", content_type="application/json")
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "invalid JSON body"}
 
 
-def test_delete_category_detaches_products_and_counts(repo):
-    books = next(c for c in repo.list_categories() if c.name == "Books")
-    book_products = repo.list_products(ProductQuery(category="Books", page_size=100)).items
-    total_before = repo.get_stats().total
-    affected = repo.delete_category(books.id)
-    assert affected == len(book_products)
-    for p in book_products:
-        fetched = repo.get_product(p.id)
-        assert fetched is not None
-        assert fetched.category is None
-    assert repo.get_stats().total == total_before
-    assert "Books" not in {c.name for c in repo.list_categories()}
-    assert "Books" not in repo.get_stats().by_category
+def test_rename_category_unknown_id_404(client):
+    resp = client.put("/api/categories/no-such-id", json={"name": "X"})
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "not found"}
 
 
-def test_delete_category_orphan_returns_zero(repo):
-    created = repo.create_product(
-        Product.from_dict({"name": "OrphanCarrier", "category": "OrphanOnly", "price": 1.0})
-    )
-    orphan = repo.get_category(created.category.id)
-    assert orphan is not None
-    # orphan it: the product is re-bound to another category (no entity given)
-    rebind = _to_product(created.id, {"name": "OrphanCarrier", "description": "d", "price": 1.0})
-    repo.update_product(rebind)
-    with contextlib.suppress(EntityNotFoundError):  # acceptable too
-        assert repo.delete_category(orphan.id) == 0
+def test_delete_category_reports_affected_products(client):
+    created = client.post(
+        "/api/products", json={"name": "DelCat", "category": "DelCatOnly", "price": 1.0}
+    ).get_json()
+    resp = client.delete(f"/api/categories/{created['category']['id']}")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"removed_from": 1}
+    got = client.get(f"/api/products/{created['id']}").get_json()
+    assert got["category"] is None  # the product survives, detached
 
 
-def test_delete_category_unknown_id_raises(repo):
-    with pytest.raises(EntityNotFoundError):
-        repo.delete_category("no-such-id")
-    with pytest.raises(EntityNotFoundError):
-        repo.delete_category("%%%not-a-real-id@@@")
+def test_delete_category_unknown_404(client):
+    resp = client.delete("/api/categories/no-such-id")
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "not found"}
 
 
-def test_rename_brand_updates_products_and_listing(repo):
-    acme = next(b for b in repo.list_brands() if b.name == "Acme")
-    acme_products = repo.list_products(ProductQuery(brand="Acme", page_size=100)).items
-    assert acme_products  # hand data invariant
-    renamed = repo.rename_brand(acme.id, "Acme Corp")
-    assert renamed.name == "Acme Corp"
-    for p in acme_products:
-        fetched = repo.get_product(p.id)
-        assert fetched is not None
-        assert fetched.brand is not None and fetched.brand.name == "Acme Corp"
-    names = [b.name for b in repo.list_brands()]
-    assert names.count("Acme Corp") == 1
-    assert "Acme" not in names
+def test_rename_brand(client):
+    items = client.get("/api/brands").get_json()
+    assert items
+    resp = client.put(f"/api/brands/{items[0]['id']}", json={"name": "Renamed Brand"})
+    assert resp.status_code == 200
+    assert resp.get_json()["name"] == "Renamed Brand"
 
 
-def test_rename_brand_id_is_stable_in_memory(repo, backend):
+def test_rename_brand_id_is_stable_in_memory(client, backend):
     # id stability across a rename is an in-memory reference detail: a
     # denormalized implementation may re-issue the id on rename.
     if backend != "memory":
         pytest.skip("id stability is specific to the in-memory reference")
-    acme = next(b for b in repo.list_brands() if b.name == "Acme")
-    renamed = repo.rename_brand(acme.id, "Acme Corp")
-    assert renamed.id == acme.id  # the reference freezes the id at creation
-    assert repo.get_brand(acme.id).name == "Acme Corp"
+    items = client.get("/api/brands").get_json()
+    resp = client.put(f"/api/brands/{items[0]['id']}", json={"name": "Renamed Brand"})
+    assert resp.status_code == 200
+    assert resp.get_json()["id"] == items[0]["id"]
 
 
-def test_rename_brand_edge_cases(repo):
-    acme = next(b for b in repo.list_brands() if b.name == "Acme")
-    assert repo.rename_brand(acme.id, "Acme").name == "Acme"
-    with pytest.raises(EntityNotFoundError):
-        repo.rename_brand("no-such-id", "X")
+def test_delete_brand_reports_affected_products(client):
+    created = client.post(
+        "/api/products", json={"name": "DelBrand", "brand": "DelBrandOnly", "price": 1.0}
+    ).get_json()
+    resp = client.delete(f"/api/brands/{created['brand']['id']}")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"removed_from": 1}
+    assert client.get(f"/api/products/{created['id']}").get_json()["brand"] is None
 
 
-def test_rename_brand_snapshot_keeps_the_old_entity(repo):
-    snapshot = repo.list_products(ProductQuery(brand="Acme", page_size=1)).items[0]
-    acme = snapshot.brand
-    repo.rename_brand(acme.id, "Acme Corp")
-    assert snapshot.brand.name == "Acme"  # the stale snapshot is the contract
-    refetched = repo.get_product(snapshot.id)
-    assert refetched is not None
-    assert refetched.brand.name == "Acme Corp"
+@pytest.mark.parametrize("path", ["/", "/categories", "/brands"])
+def test_timing_footer_present_on_html_pages(client, path):
+    resp = client.get(path)
+    assert resp.status_code == 200
+    assert "text/html" in resp.content_type
+    html = resp.get_data(as_text=True)
+    assert "</body>" in html  # the anchor every page must keep
+    # FR decimal comma, injected right before the final </body>
+    assert re.search(r"Générée en \d+,\d ms</footer></body>", html)
 
 
-def test_delete_brand_detaches_products_and_counts(repo):
-    acme = next(b for b in repo.list_brands() if b.name == "Acme")
-    acme_products = repo.list_products(ProductQuery(brand="Acme", page_size=100)).items
-    total_before = repo.get_stats().total
-    affected = repo.delete_brand(acme.id)
-    assert affected == len(acme_products)
-    for p in acme_products:
-        fetched = repo.get_product(p.id)
-        assert fetched is not None
-        assert fetched.brand is None
-    assert repo.get_stats().total == total_before
-    assert "Acme" not in {b.name for b in repo.list_brands()}
+@pytest.mark.parametrize(
+    "path", ["/api/products", "/api/products/stats", "/api/categories", "/api/brands", "/meta"]
+)
+def test_timing_footer_absent_from_json(client, path):
+    resp = client.get(path)
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert "page-timing" not in body
+    assert "Générée en" not in body
 
 
-def test_delete_brand_orphan_returns_zero(repo):
-    created = repo.create_product(
-        Product.from_dict({"name": "OrphanCarrier2", "brand": "OrphanBrand", "price": 1.0})
-    )
-    orphan = repo.get_brand(created.brand.id)
-    assert orphan is not None
-    rebind = _to_product(created.id, {"name": "OrphanCarrier2", "description": "d", "price": 1.0})
-    repo.update_product(rebind)
-    with contextlib.suppress(EntityNotFoundError):  # acceptable too
-        assert repo.delete_brand(orphan.id) == 0
+def test_ui_entity_routes_serve_pages(client):
+    for path in ("/categories", "/brands"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert "text/html" in resp.content_type
 
 
-def test_delete_brand_unknown_id_raises(repo):
-    with pytest.raises(EntityNotFoundError):
-        repo.delete_brand("no-such-id")
-    with pytest.raises(EntityNotFoundError):
-        repo.delete_brand("%%%not-a-real-id@@@")
+def test_ui_index_serves_html(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.content_type
+    assert "Catalogue produits" in resp.get_data(as_text=True)
 
 
-def test_entity_ids_follow_the_slug_rule(repo, backend):
-    # SLUG ids are an in-memory reference detail: this format is NEVER
-    # asserted across backends.
-    if backend != "memory":
-        pytest.skip("slug ids are specific to the in-memory reference")
-    a = repo.create_product(
-        Product.from_dict({"name": "S1", "category": "A/B", "brand": "B/C", "price": 1.0})
-    )
-    assert a.category.id == "a-b"
-    assert a.brand.id == "b-c"
-    b = repo.create_product(
-        Product.from_dict({"name": "S2", "category": "A-B", "price": 1.0})
-    )
-    assert b.category.id == "a-b-2"  # slug collision: -2, in creation order
-    c = repo.create_product(
-        Product.from_dict({"name": "S3", "category": "A/B", "price": 1.0})
-    )
-    assert c.category.id == "a-b"  # known name reuses its frozen id
-    d = repo.create_product(
-        Product.from_dict({"name": "S4", "category": "??? ???", "price": 1.0})
-    )
-    assert d.category.id.startswith("u-") and len(d.category.id) == 10  # empty slug fallback
-    e = repo.create_product(
-        Product.from_dict({"name": "S5", "brand": "Café", "price": 1.0})
-    )
-    assert e.brand.id == "caf"  # lowercase only, no unicode fold: é -> "-"
-    # the hand data's known name resolves through the registry
-    books = repo.get_category("books")
-    assert books is not None and books.name == "Books"
-
-
-def test_ensure_indexes_idempotent(repo):
-    repo.ensure_indexes()
-    repo.ensure_indexes()
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/static/index.html",
+        "/static/app.js",
+        "/static/style.css",
+        "/static/categories.html",
+        "/static/categories.js",
+        "/static/brands.html",
+        "/static/brands.js",
+    ],
+)
+def test_ui_static_assets_served(client, path):
+    assert client.get(path).status_code == 200

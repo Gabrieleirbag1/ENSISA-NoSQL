@@ -3,6 +3,10 @@ name = "warehouse"
 version = "0.1.0"
 description = "Product-catalog API with two interchangeable repository backends: a naive in-memory reference and an unimplemented MongoDB backend."
 requires-python = ">=3.10"
+dependencies = [
+    "flask==3.1.3",
+    "pymongo==4.18.0",
+]
 
 [tool.ruff]
 line-length = 100
@@ -15,3 +19,12 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 testpaths = ["tests"]
 addopts = "-q"
 pythonpath = ["."]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pytest==8.4.2",
+    "ruff==0.16.6",
+]
