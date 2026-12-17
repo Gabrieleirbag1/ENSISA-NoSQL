@@ -17,7 +17,7 @@ import re
 from typing import Any
 
 from bson import ObjectId
-from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, HASHED, MongoClient, ReturnDocument
 from pymongo.collection import Collection
 
 from models import (
@@ -365,6 +365,19 @@ class MongoProductRepository(ProductRepository):
                 )
                 for category_group in facet_result["by_category"]
             },
+        )
+
+    def configure(self) -> None:
+        """Shard the product collection on a hashed ``_id``. Idempotent.
+
+        No-op when the server is not a ``mongos`` router (standalone mongod).
+        """
+        LOGGER.info("configure()")
+        if self._mongo_client.admin.command("hello").get("msg") != "isdbgrid":
+            return
+        self._product_collection.create_index([("_id", HASHED)])
+        self._mongo_client.admin.command(
+            "shardCollection", self._product_collection.full_name, key={"_id": HASHED}
         )
 
     def ensure_indexes(self) -> None:
